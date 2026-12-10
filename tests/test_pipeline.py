@@ -11,7 +11,7 @@ Expected summary: Adelie/Torgersen -> 2 penguins, 3.50 kg; Gentoo/Biscoe -> 1 pe
 import pandas as pd
 import pytest
 
-from src.pipeline import extract, load, run, transform
+from src.pipeline import extract, load, load_to_mongo, run, transform
 
 SAMPLE = "data/test_sample.csv"
 
@@ -80,8 +80,44 @@ def test_load_writes_csv_with_expected_fields_and_values(tmp_path):
     assert saved.to_dict("records") == EXPECTED_SUMMARY.to_dict("records")
 
 
-def test_full_pipeline_on_sample_produces_expected_output(tmp_path):
+def test_full_pipeline_on_sample_produces_expected_output(tmp_path, monkeypatch):
     """Complete pipeline: test_sample.csv -> the two expected summary rows on disk."""
+    monkeypatch.delenv("MONGO_URI", raising=False)  # CSV only; no database needed
     out = tmp_path / "summary.csv"
     run(SAMPLE, out)
     pd.testing.assert_frame_equal(pd.read_csv(out), EXPECTED_SUMMARY)
+
+
+class FakeCollection:
+    """Stands in for a pymongo Collection so the database tests need no server."""
+
+    def __init__(self, existing=None):
+        self.docs = list(existing or [])
+
+    def delete_many(self, query):
+        self.docs.clear()
+
+    def insert_many(self, docs):
+        self.docs.extend(dict(d) for d in docs)
+
+
+def test_load_to_mongo_inserts_one_document_per_summary_row():
+    """Database load: 2 summary rows -> 2 documents with native Python values."""
+    coll = FakeCollection()
+    inserted = load_to_mongo(EXPECTED_SUMMARY, coll)
+    assert inserted == 2
+    assert coll.docs == [
+        {"species": "Adelie", "island": "Torgersen", "penguin_count": 2, "avg_body_mass_kg": 3.5},
+        {"species": "Gentoo", "island": "Biscoe", "penguin_count": 1, "avg_body_mass_kg": 4.5},
+    ]
+    # pymongo cannot encode numpy types, so values must be plain Python ints
+    assert type(coll.docs[0]["penguin_count"]) is int
+
+
+def test_load_to_mongo_rerun_replaces_old_documents():
+    """Database load: re-running replaces stale documents instead of duplicating them."""
+    coll = FakeCollection(existing=[{"species": "old", "island": "old"}])
+    load_to_mongo(EXPECTED_SUMMARY, coll)
+    load_to_mongo(EXPECTED_SUMMARY, coll)
+    assert len(coll.docs) == 2
+    assert {"species": "old", "island": "old"} not in coll.docs

@@ -2,18 +2,27 @@
 
 Stages
 ------
-extract   -- read the raw CSV into a DataFrame
-transform -- remove duplicates, coerce types, reject invalid rows,
-             convert grams to kilograms, and aggregate by species/island
-load      -- write the summary table to a CSV file
+extract        -- read the raw CSV into a DataFrame
+transform      -- remove duplicates, coerce types, reject invalid rows,
+                  convert grams to kilograms, and aggregate by species/island
+load           -- write the summary table to a CSV file
+load_to_mongo  -- (optional) also write the summary to MongoDB when the
+                  MONGO_URI environment variable is set
 
 Usage
 -----
     python -m src.pipeline [INPUT_CSV] [OUTPUT_CSV]
+
+Environment variables (all optional; see .env.example)
+-----------------------------------------------------
+    MONGO_URI         MongoDB connection string. If unset, the database step is skipped.
+    MONGO_DB          Database name   (default: penguin_etl)
+    MONGO_COLLECTION  Collection name (default: avg_mass_by_species_island)
 """
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -22,6 +31,8 @@ import pandas as pd
 
 DEFAULT_INPUT = "data/penguins.csv"
 DEFAULT_OUTPUT = "output/avg_mass_by_species_island.csv"
+DEFAULT_MONGO_DB = "penguin_etl"
+DEFAULT_MONGO_COLLECTION = "avg_mass_by_species_island"
 
 # Columns a record must have (non-missing) to be kept
 REQUIRED_COLUMNS = ["species", "island", "body_mass_g"]
@@ -92,22 +103,61 @@ def load(df: pd.DataFrame, path: str | Path) -> Path:
     return path
 
 
+def load_to_mongo(df: pd.DataFrame, collection) -> int:
+    """Replace the contents of a MongoDB collection with the summary rows.
+
+    The collection is cleared first, so re-running the pipeline does not
+    create duplicate documents. `collection` is a pymongo Collection (or any
+    object with delete_many/insert_many, which lets the tests use a fake).
+
+    Returns:
+        The number of documents inserted.
+    """
+    records = df.to_dict("records")  # pandas returns native Python int/float/str
+    collection.delete_many({})
+    if records:
+        collection.insert_many(records)
+    return len(records)
+
+
+def get_mongo_collection(uri: str):
+    """Connect to MongoDB and return the target collection (names from env vars)."""
+    from pymongo import MongoClient  # imported here so CSV-only runs don't need a DB
+
+    client = MongoClient(uri, serverSelectionTimeoutMS=10_000)
+    client.admin.command("ping")  # fail fast with a clear error if unreachable
+    db_name = os.environ.get("MONGO_DB", DEFAULT_MONGO_DB)
+    coll_name = os.environ.get("MONGO_COLLECTION", DEFAULT_MONGO_COLLECTION)
+    return client[db_name][coll_name]
+
+
 def run(input_path: str | Path = DEFAULT_INPUT,
         output_path: str | Path = DEFAULT_OUTPUT) -> pd.DataFrame:
-    """Run extract -> transform -> load and print run metrics."""
+    """Run extract -> transform -> load (+ optional MongoDB load) and print run metrics."""
     start = time.perf_counter()
 
     raw = extract(input_path)
     summary, stats = transform(raw)
     saved = load(summary, output_path)
 
+    mongo_uri = os.environ.get("MONGO_URI")
+    mongo_written = None
+    if mongo_uri:
+        collection = get_mongo_collection(mongo_uri)
+        mongo_written = load_to_mongo(summary, collection)
+        mongo_target = f"{collection.database.name}.{collection.name}"
+
     elapsed = time.perf_counter() - start
     print("Pipeline complete")
-    print(f"  records read:        {len(raw)}")
-    print(f"  duplicates removed:  {stats['duplicates_removed']}")
-    print(f"  records rejected:    {stats['rejected']}")
+    print(f"  records read:         {len(raw)}")
+    print(f"  duplicates removed:   {stats['duplicates_removed']}")
+    print(f"  records rejected:     {stats['rejected']}")
     print(f"  summary rows written: {len(summary)} -> {saved}")
-    print(f"  elapsed time:        {elapsed:.3f}s")
+    if mongo_written is None:
+        print("  MongoDB:              skipped (MONGO_URI not set)")
+    else:
+        print(f"  MongoDB:              {mongo_written} documents -> {mongo_target}")
+    print(f"  elapsed time:         {elapsed:.3f}s")
     return summary
 
 
