@@ -151,7 +151,7 @@ pytest prints PASSED or FAILED for each test and exits with a non-zero status if
 ├── data/test_sample.csv      # small fixed input for the tests
 ├── expected_output/          # reference output
 ├── output/                   # pipeline writes here (mounted from host)
-└── assets/architecture.svg
+└── assets/architecture.svg   # ETL architecture image
 ```
 
 ## Credits
